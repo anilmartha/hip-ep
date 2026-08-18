@@ -766,7 +766,16 @@ static bool gqa_flash_decode_enabled() {
   // resolve to the wave64 device constant on CDNA (MI350). The two disagree on
   // wave64, so disable flash_decode there and let the dispatch fall back to the
   // wave-agnostic fused_decode kernel -- correct on both wave sizes.
-  return env_enabled && !hipdnn_device_is_wave64();
+  //
+  // gfx1170 is excluded for a different reason: hip_gqa_flash_decode selects
+  // legacy_gqa_flash_decode_wmma_kernel for head_dim 64 based on head_dim
+  // alone, and that kernel is built on the gfx11 WMMA intrinsics (see
+  // hipdnn_device_is_gfx1170 in hip_arch_compat.h). Disabling it here routes
+  // the device to the scalar fused_decode kernel, matching how wave64 is
+  // handled -- the kernel-side `use_wmma` has no arch check precisely because
+  // this host gate is what keeps non-WMMA devices away from it.
+  return env_enabled && !hipdnn_device_is_wave64() &&
+         !hipdnn_device_is_gfx1170();
 }
 
 // Smart-dispatch threshold for the legacy GQA decode (sq == 1). When total_seq
@@ -2087,10 +2096,12 @@ int wrap_group_query_attention(
   // trap on CDNA (wave64, e.g. MI350). Route wave64 to the decomposed hipBLASLt
   // pipeline below (MFMA GEMMs + wave-portable scalar kernels), which is
   // feature-complete and correct on both wave sizes. RDNA is unaffected.
+  // gfx1170 is also excluded: see hipdnn_device_is_gfx1170() in
+  // hip_arch_compat.h for the observed intermittent WMMA fault on that chip.
   const bool fused_supported =
       element_size_bytes == 2 && no_causal == 0 && window_ok && sink_ok &&
       head_dim_ok && decode_geometry_ok && attention_bias == nullptr &&
-      !hipdnn_device_is_wave64();
+      !hipdnn_device_is_wave64() && !hipdnn_device_is_gfx1170();
 
   // The quantized-cache kernels live exclusively on the fused path, which is
   // disabled above on wave64 because it is built on the RDNA-only WMMA

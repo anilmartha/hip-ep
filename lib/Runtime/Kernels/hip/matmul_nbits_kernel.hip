@@ -109,6 +109,9 @@ static std::string getTuneCachePath(const char *name) {
            ".txt";
 }
 
+// hipdnn_device_is_gfx1170() is declared in hip_arch_compat.h (included
+// above) so it can be shared with lib/Runtime/real/gqa.cpp.
+
 static void loadTuneCacheFile(const std::string &path,
                               std::unordered_map<std::string, int> &cache,
                               int maxConfigId) {
@@ -3294,13 +3297,17 @@ static int tuneWmmaConfig(
     _Float16* dq_buf = ensureDqBuffer(N, K);
 
     float best_ms = 1e30f;
-    int   best_id = 9;
+    int   best_id = -1;
     constexpr int WARMUP = 1;
     constexpr int ITERS  = 5;
 
     for (int cid = 0; cid < kNumWmmaConfigs; cid++) {
         auto& cfg = kWmmaConfigs[cid];
         if (cfg.bn < 64 && N > 2 * cfg.bn) continue;
+
+        // Clear any stale last-error so a failure below is attributable to
+        // this config, not a prior one.
+        hipGetLastError();
 
         for (int w = 0; w < WARMUP; w++)
             launchWmmaConfig(cid, stream, M, N, K, A, lda, B,
@@ -3311,10 +3318,32 @@ static int tuneWmmaConfig(
             launchWmmaConfig(cid, stream, M, N, K, A, lda, B,
                              scales, zeros, gs, ngk, C, ldc, has_zp, dq_buf);
         hipEventRecord(ev1, stream);
-        hipEventSynchronize(ev1);
+        hipError_t sync_err = hipEventSynchronize(ev1);
 
         float ms = 0.0f;
-        hipEventElapsedTime(&ms, ev0, ev1);
+        hipError_t elapsed_err = hipEventElapsedTime(&ms, ev0, ev1);
+        hipError_t launch_err  = hipGetLastError();
+        bool config_ok = (sync_err == hipSuccess) &&
+                         (elapsed_err == hipSuccess) &&
+                         (launch_err == hipSuccess);
+
+        if (!config_ok) {
+            CUSTOM_KERNELS_DEBUG_LOG(
+                "[custom_kernels]   wmma config[%2d] %s bm=%3d bn=%3d sw=%d : "
+                "FAILED (%s)\n",
+                cid, kWmmaConfigs[cid].fused ? "fused " : "dq+gem",
+                kWmmaConfigs[cid].bm, kWmmaConfigs[cid].bn,
+                kWmmaConfigs[cid].swizzle_n,
+                hipGetErrorString(sync_err != hipSuccess ? sync_err :
+                                  elapsed_err != hipSuccess ? elapsed_err :
+                                  launch_err));
+            // A real launch failure corrupts the HIP context/queue; it is
+            // sticky and every later call in this process will keep failing.
+            // Stop the sweep instead of burning through the remaining
+            // configs (all reporting a bogus 0ms) and never let a crashing
+            // config win the "fastest" comparison by default.
+            break;
+        }
 
         CUSTOM_KERNELS_DEBUG_LOG(
             "[custom_kernels]   wmma config[%2d] %s bm=%3d bn=%3d sw=%d : %.4f ms\n",
@@ -3330,6 +3359,14 @@ static int tuneWmmaConfig(
 
     hipEventDestroy(ev0);
     hipEventDestroy(ev1);
+
+    if (best_id < 0) {
+        CUSTOM_KERNELS_DEBUG_LOG(
+            "[custom_kernels] WMMA autotune: M=%d N=%d K=%d gs=%d zp=%s -> "
+            "every config failed to launch\n",
+            M, N, K, gs, has_zp ? "yes" : "no");
+        return best_id;
+    }
 
     CUSTOM_KERNELS_DEBUG_LOG(
         "[custom_kernels] WMMA autotune: M=%d N=%d K=%d gs=%d zp=%s -> "
@@ -3461,6 +3498,14 @@ static int getOrTuneWmmaConfig(
 
     int best = tuneWmmaConfig(stream, M, N, K, A, lda, B,
                                scales, zeros, gs, ngk, C, ldc, has_zp);
+    if (best < 0) {
+        // Every config failed to launch (likely a real GPU fault) — do not
+        // persist this shape as "tuned", so a later retry in a fresh
+        // process (with a clean HIP context) can attempt it again instead
+        // of being permanently stuck.
+        return best;
+    }
+
     wmma_cache[key] = best;
     saveWmmaCache();
 
@@ -6038,8 +6083,10 @@ extern "C" int hip_matmul_nbits(
   // there is no WMMA, so the prefill fast path is unavailable here; int4 M>=16
   // is instead served by the dequant-once + hipBLASLt path in
   // lib/Runtime/real/matmul_nbits.cpp, and any residual case falls through to
-  // the correct GEMV/naive fallback below.
-  if (wmma_data_format && M >= kBlockDim && !hipdnn_device_is_wave64()) {
+  // the correct GEMV/naive fallback below. gfx1170 is also excluded: see
+  // hipdnn_device_is_gfx1170() above for the observed intermittent fault.
+  if (wmma_data_format && M >= kBlockDim && !hipdnn_device_is_wave64() &&
+      !hipdnn_device_is_gfx1170()) {
     CUSTOM_KERNELS_DEBUG_LOG(
         "[custom_kernels] hip_matmul_nbits: WMMA fast path M=%lld N=%lld "
         "K=%lld bs=%lld zp=%s bias=%s\n",
@@ -6066,6 +6113,16 @@ extern "C" int hip_matmul_nbits(
     int wmma_cfg = getOrTuneWmmaConfig(
         hip_stream, iM, iN, iK, a_ptr, lda, b_ptr,
         s_ptr, z_ptr, gs, ngk, out_ptr, ldc, has_zp);
+
+    if (wmma_cfg < 0) {
+      fprintf(stderr,
+              "[custom_kernels] hip_matmul_nbits: WMMA autotune could not "
+              "find a working config for M=%lld N=%lld K=%lld bs=%lld "
+              "zp=%s (every candidate kernel launch failed)\n",
+              (long long)M, (long long)N, (long long)K, (long long)block_size,
+              zero_points ? "yes" : "null");
+      return static_cast<int>(hipErrorLaunchFailure);
+    }
 
     _Float16* dq_buf = kWmmaConfigs[wmma_cfg].fused
                            ? nullptr : ensureDqBuffer(iN, iK);

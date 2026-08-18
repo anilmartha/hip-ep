@@ -83,6 +83,7 @@ __device__ static inline int hipdnn_sudot4(int a, int b, int acc) {
  * device after hipSetDevice. Query failure yields 32, the RDNA/WMMA-capable
  * default, so dispatch decisions stay as they were before CDNA support. */
 #ifdef __cplusplus
+#include <cstring>
 #include <hip/hip_runtime.h>
 static inline int hipdnn_device_wave_size() {
   constexpr int kMaxCachedDevices = 16;
@@ -113,6 +114,41 @@ static inline int hipdnn_device_wave_size() {
 
 static inline bool hipdnn_device_is_wave64() {
   return hipdnn_device_wave_size() >= 64;
+}
+
+/* gfx1170 (RDNA 3.5 / Strix-class APU) has been observed to intermittently
+ * fault mid-kernel on WMMA-based fast paths (e.g. the int4 MatMulNBits
+ * WMMA kernels): the same config/shape/args sometimes launch cleanly
+ * several times in a row and sometimes fault on the very first launch,
+ * with no Windows TDR / display-driver-reset event recorded -- i.e. a
+ * user-mode-reported GPU fault rather than a deterministic bug in the
+ * calling kernel's indexing. Callers route gfx1170 to their WMMA-free
+ * fallback (dequant+GEMM, GEMV, naive, or the decomposed hipBLASLt
+ * pipeline) until the underlying driver/compiler issue is understood.
+ * Cached per device ordinal like hipdnn_device_wave_size() above. */
+static inline bool hipdnn_device_is_gfx1170() {
+  constexpr int kMaxCachedDevices = 16;
+  static int cached[kMaxCachedDevices] = {};  // 0 = unprobed, 1 = yes, -1 = no
+
+  auto probe = [](int d) {
+    hipDeviceProp_t prop;
+    return (hipGetDeviceProperties(&prop, d) == hipSuccess &&
+            std::strncmp(prop.gcnArchName, "gfx1170", 7) == 0)
+               ? 1 : -1;
+  };
+
+  int dev = 0;
+  if (hipGetDevice(&dev) != hipSuccess || dev < 0)
+    return false;
+  if (dev >= kMaxCachedDevices)
+    return probe(dev) == 1;
+
+  int v = cached[dev];
+  if (v == 0) {
+    v = probe(dev);
+    cached[dev] = v;
+  }
+  return v == 1;
 }
 #endif
 
